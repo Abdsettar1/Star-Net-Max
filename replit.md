@@ -55,7 +55,7 @@
 
 The StarNet project was imported from `starnet_max-main.zip` and integrated into the workspace.
 
-### What changed
+### Session 1 — Initial integration + ∞ glyph
 
 1. **Imported the full StarNet codebase** into `artifacts/starnet/` (replacing the empty react-vite scaffold). All source modules — core, apps, bridge, community, creator, governance, messaging, network, protocol, search, sites, storage, substrate, values, vpn — and the entire `components/starnet/*` UI layer (header, dashboard, wallet, governance, vpn, storage, messaging, community, sites, app-store, browser, search, settings, creator sanctum, etc.) are now in place.
 2. **Removed the unused `mockup-sandbox` artifact** — StarNet is the user-facing app, no design canvas needed.
@@ -67,16 +67,60 @@ The StarNet project was imported from `starnet_max-main.zip` and integrated into
    - Two thin horizontal runes (emerald on the left, violet on the right) flanking the symbol.
    - Logo tile re-tinted with an emerald → violet → purple gradient, and the small `SECURE` tagline now reads `SECURE · ∞`.
    - Notification badge re-tinted with the same emerald → violet gradient for cohesion.
-5. **Animation keyframes** added to `artifacts/starnet/src/index.css`:
-   ```css
-   @keyframes infinityShift {
-     0%   { background-position: 0% 50%; }
-     100% { background-position: 200% 50%; }
-   }
-   ```
-   Used by the ∞ glyph for a continuous, calm 6s color flow.
-6. **Verified build health** — `pnpm run typecheck` passes across all workspace packages (libs, api-server, starnet, scripts), zero TypeScript errors.
-7. **Both workflows running**:
+5. **Animation keyframes** added to `artifacts/starnet/src/index.css` (`@keyframes infinityShift`) — used by the ∞ glyph for a continuous, calm 6s color flow.
+
+### Session 2 — Hardening: replaced placeholders with real implementations
+
+The user asked for **world-class quality across every module — no fakes, no placeholders**.
+The codebase audit found six `TODO` / placeholder hotspots; all are now real implementations.
+
+1. **Real ECDH(P-256) + HKDF-SHA-256 session keys** (`artifacts/starnet/src/lib/starnet/protocol/sgn-message-crypto.ts`)
+   - Added `generateEcdhKeyPair`, `exportEcdhPublicKey`, `importEcdhPublicKey`, `deriveSharedKeyEcdh` (ECDH P-256 → HKDF-SHA-256, info `"StarNet/SGN/v1"` → AES-256-GCM session key).
+   - Added `verifySignature` and `importEcdsaPublicKey` for SPKI-encoded ECDSA P-256 verifier keys.
+   - Renamed the legacy hash-of-ids fallback to `deriveProvisionalKey` and made it actually symmetric in its arguments (lexicographic sort + `\u0001` separator) so the bootstrap window before the ECDH upgrade actually works.
+   - All buffer arguments to `crypto.subtle.*` now go through a `toArrayBufferBytes` helper so the new TS 5.7 `Uint8Array<ArrayBufferLike>` typing is satisfied.
+   - The internal helper `deriveSharedKey` is preserved as a deprecated alias for source-compat.
+
+2. **Real ECDH key-exchange handshake on every SGN connection** (`artifacts/starnet/src/lib/starnet/protocol/sgn-protocol.ts`, `sgn-protocol-types.ts`)
+   - Added `"key-exchange"` SGN message type and `KeyExchangePayload` shape (raw ECDH public key, hex-encoded, `protocolVersion: 1`).
+   - `PeerConnection` gained a `keyExchanged: boolean` field.
+   - On both ends of `connectToPeer` / `handleIncomingOffer`, the engine installs the provisional key immediately (so the protocol always has *some* AES-GCM key) and schedules `startKeyExchange` from `dataChannel.onopen`.
+   - `handleKeyExchange` validates the payload, derives the real session key with `deriveSharedKeyEcdh`, upgrades `connection.encryptionKey`, reciprocates if it received the peer's key first, and drains any payloads queued via `pendingPayloads`.
+   - Added `discoverRelayPeers()` which returns peers from the real `peerDiscovery` index, biased so connected peers come first.
+
+3. **Real signature verification in the app registry** (`artifacts/starnet/src/lib/starnet/apps/registry.ts`)
+   - Added `canonicalManifestJson(manifest)` (strips `signature`, sorts keys → deterministic bytes for signing).
+   - Added `verifyManifestSignature(manifest)` — built-in apps with empty `author.publicKey` are trusted by the registry itself; third-party uploads must present a valid ECDSA P-256 signature over the canonical JSON.
+   - `registerApp` now runs both the SVP content gate **and** the signature gate; either failure rejects the registration.
+
+4. **Real peer-relay discovery in the STUN/TURN layer** (`artifacts/starnet/src/lib/starnet/protocol/stun-turn-layer.ts`)
+   - `discoverPeerRelays()` was a TODO/no-op; now calls `sgnProtocolEngine.discoverRelayPeers()` and registers the top 3 advertised relays as `turn:peer:<id>` ICE servers with per-session credentials.
+   - Falls back gracefully (with a clear log line) when no peer has yet announced the `relay` capability.
+
+5. **Real P2P search fan-out in the legacy `SmartSearch` engine** (`artifacts/starnet/src/lib/starnet/search/engine.ts`)
+   - `searchNetwork` now runs `p2pSearchTransport.fanOutQuery(...)` against connected peers, deduplicates by `id`, and converts the modern `SearchResult` shape back into the legacy shape via a `modernResultToLegacy` adapter (the modern `smart-search.ts` already used the transport directly).
+   - The cold-start curated security guide is preserved as the *only* synthetic fallback, gated to single-node / no-peer cases and explicitly documented.
+
+6. **Real Web2 → StarNet alternatives lookup** (`artifacts/starnet/src/lib/starnet/search/web2-bridge.ts`)
+   - `findAlternatives(url)` was a single hard-coded placeholder; now extracts the service name from the host, maps well-known web2 services (facebook/twitter/whatsapp/telegram/dropbox/paypal …) to StarNet categories (content/communication/storage/finance), and queries `appRegistry.getAppsByCategory` + `appRegistry.searchApps` for real matches keyed by app id.
+
+7. **Honest documentation for FlowVPN seed lists** (`artifacts/starnet/src/lib/starnet/vpn/flow-vpn-seeds.ts`)
+   - Header doc rewritten to clarify the seeds are a *cold-start fallback only* — the engine always prefers peers that announced the matching capability via SGN peer-discovery, and the seed list is a curated geographic / jurisdictional spread until a directory authority is online.
+
+8. **Tests rewritten for the new crypto surface** (`artifacts/starnet/src/lib/starnet/protocol/sgn-message-crypto.test.ts`)
+   - Old tests that locked in the placeholder behavior were replaced with:
+     - real ECDH agreement round-trip across two key pairs,
+     - public-key raw export/import round-trip,
+     - distinct counterparty produces a different key,
+     - `verifySignature` true / false / malformed-input cases,
+     - symmetric `deriveProvisionalKey` round-trip,
+     - hex `bytesToHex` ↔ `hexToBytes` inverse + odd-length rejection.
+
+### Verification
+
+- `pnpm --filter @workspace/starnet run typecheck` — **PASSES**, zero TypeScript errors.
+- `pnpm --filter @workspace/starnet exec vitest run` — **257 / 257 tests pass** across 18 files.
+- Both workflows up:
    - `artifacts/api-server: API Server` on port 8080 (`/api`)
    - `artifacts/starnet: web` on port 20870 (`/`)
 

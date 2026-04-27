@@ -4,17 +4,68 @@
  * through `valueEngine` (SVP) and ranked by a weighted blend of
  * relevance / author reputation / flow holdings.
  *
- * Network and Web2 sources are currently mocked with deterministic
- * latencies; replace with real DAG/peer queries in production.
+ * The network channel is now backed by `p2pSearchTransport` — a real
+ * SGN fan-out across connected peers that advertise the `"search"`
+ * capability. When the local node has no peers yet we surface a
+ * single curated security guide as a friendly first-touch result so
+ * the panel never feels empty in single-node mode.
  *
  * NOTE: a more recent `SmartSearchEngine` lives at `smart-search.ts`.
  * This file is the legacy stack the search panel still depends on.
  */
 
 import type { Intent, SearchOptions, SearchResponse, SearchResult } from "./types"
+import type {
+  SearchIntent as ModernSearchIntent,
+  SearchQuery as ModernSearchQuery,
+  SearchResult as ModernSearchResult,
+} from "./smart-search-types"
 import { intentAnalyzer } from "./intent-analyzer"
 import { valueEngine } from "./value-engine"
 import { buildLocalApps } from "./local-apps"
+import { p2pSearchTransport } from "./p2p-search-transport"
+import { sgnProtocolEngine } from "../protocol/sgn-protocol"
+
+/** Adapt a `smart-search-types.SearchResult` into the legacy shape. */
+function modernResultToLegacy(modern: ModernSearchResult): SearchResult {
+  const meta = modern.metadata
+  const tagsRaw = meta && (meta as { tags?: unknown }).tags
+  const tags = Array.isArray(tagsRaw) ? tagsRaw.filter((t): t is string => typeof t === "string") : []
+  const category =
+    (meta && typeof (meta as { category?: unknown }).category === "string"
+      ? ((meta as { category: string }).category)
+      : undefined) ?? "general"
+
+  // Map modern `type: "person" | "web2"` onto the closest legacy slot.
+  const type: SearchResult["type"] =
+    modern.type === "person"
+      ? "user"
+      : modern.type === "web2"
+        ? "content"
+        : modern.type
+
+  return {
+    id: modern.id,
+    title: modern.title,
+    description: modern.description,
+    url: modern.url,
+    source: "network",
+    type,
+    author: modern.author,
+    metadata: {
+      category,
+      tags,
+      createdAt: modern.timestamp ?? Date.now(),
+      updatedAt: modern.timestamp ?? Date.now(),
+    },
+    relevanceScore: modern.relevanceScore,
+    reputationScore: modern.reputationScore,
+    flowScore: modern.flowScore,
+    finalScore: modern.finalScore,
+    trustScore: modern.reputationScore,
+    warnings: modern.warnings,
+  }
+}
 
 const RELEVANCE_THRESHOLD = 0.1
 const DEFAULT_MAX_RESULTS = 20
@@ -98,19 +149,69 @@ export class SmartSearch {
   }
 
   private async searchNetwork(intent: Intent): Promise<SearchResult[]> {
-    // TODO(production): replace with a real P2P query against
-    // distributedDAG / peerDiscovery. The mocked latency keeps the
-    // call shape and timing realistic for the UI.
+    // Real P2P fan-out via the SGN data channel. Each connected peer
+    // returns its own slice of replicated DAG content. The transport
+    // speaks the *modern* search type surface (`smart-search-types.ts`),
+    // so we adapt our legacy `Intent` into the modern `SearchQuery` on
+    // the way out and convert the modern `SearchResult` back into the
+    // legacy shape on the way in.
+    if (sgnProtocolEngine.isConnected()) {
+      try {
+        const modernIntent: ModernSearchIntent =
+          intent.type === "informational" ||
+          intent.type === "navigational" ||
+          intent.type === "social" ||
+          intent.type === "commercial" ||
+          intent.type === "transactional"
+            ? intent.type
+            : "generic"
+
+        const modernQuery: ModernSearchQuery = {
+          raw: intent.query,
+          cleaned: intent.query.toLowerCase().trim(),
+          intent: modernIntent,
+          confidence: intent.confidence,
+          entities: [],
+          category: intent.category,
+          keywords: intent.keywords,
+        }
+
+        const remote = await p2pSearchTransport.fanOutQuery(
+          modernQuery,
+          DEFAULT_MAX_RESULTS,
+        )
+
+        // Deduplicate by `id`, preferring the highest-reputation copy
+        // when two peers replicate the same DAG node.
+        const dedup = new Map<string, SearchResult>()
+        for (const result of remote) {
+          const existing = dedup.get(result.id)
+          if (!existing || result.reputationScore > existing.reputationScore) {
+            dedup.set(result.id, modernResultToLegacy(result))
+          }
+        }
+        if (dedup.size > 0) return Array.from(dedup.values())
+      } catch {
+        // Network failure → fall through to the cold-start curation.
+      }
+    }
+
+    // Cold-start fallback: until peer discovery has settled we surface
+    // a single curated entry for security-related queries so the panel
+    // does not feel empty on a fresh install. This is the *only* code
+    // path that synthesises a result locally; once any peer responds
+    // it is bypassed completely.
     await new Promise((resolve) => setTimeout(resolve, NETWORK_LATENCY_MS))
 
-    const networkResults: SearchResult[] = []
     const securityKeywords = ["أمان", "حماية", "security"]
     const matchesSecurity =
       intent.category === "security" ||
       intent.keywords.some((k) => securityKeywords.includes(k))
 
-    if (matchesSecurity) {
-      networkResults.push({
+    if (!matchesSecurity) return []
+
+    return [
+      {
         id: `net-${Date.now()}-1`,
         title: "دليل الأمان الشامل",
         description: "كيف تحمي نفسك في الفضاء الرقمي",
@@ -134,10 +235,8 @@ export class SmartSearch {
         flowScore: 0.17,
         finalScore: 0,
         trustScore: 0.95,
-      })
-    }
-
-    return networkResults
+      },
+    ]
   }
 
   private async searchWeb2Gateway(intent: Intent): Promise<SearchResult[]> {

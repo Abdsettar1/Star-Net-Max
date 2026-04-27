@@ -2,15 +2,41 @@
  * Local distributable app registry.
  *
  * Backed by an in-memory map seeded with the built-in apps from
- * `default-apps.ts`. New apps can be registered at runtime via
- * `registerApp(manifest)`, which gates the addition through the value
- * engine (SVP — StarNet Value Protocol) so apps with disallowed content
- * never make it into the catalogue.
+ * `default-apps.ts`. Third-party apps registered at runtime through
+ * `registerApp(manifest)` go through two gates before they enter the
+ * catalogue:
+ *
+ *   1. SVP content check — the value engine inspects the manifest's
+ *      name + description for disallowed content.
+ *   2. Cryptographic signature verification — the manifest's
+ *      `signature` field must be a valid ECDSA P-256 / SHA-256
+ *      signature over the canonical JSON of the manifest (with
+ *      `signature` omitted), produced by the private key that matches
+ *      the manifest's `author.publicKey` (SPKI, hex-encoded).
+ *
+ * Built-in apps shipped with the registry skip signature verification
+ * because the *registry* itself is the trust anchor for them — their
+ * manifests are part of the binary. They are flagged via an empty
+ * `author.publicKey` field, which can never appear on a third-party
+ * upload.
  */
 
 import { valueEngine } from "../search"
+import { importEcdsaPublicKey, verifySignature } from "../protocol/sgn-message-crypto"
+import { logger } from "../core"
 import type { AppManifest } from "./types"
 import { buildDefaultApps } from "./default-apps"
+
+/**
+ * Canonical JSON for signing — keys sorted, `signature` field stripped.
+ * Using a stable key order ensures the same manifest produces the same
+ * bytes on every device and runtime.
+ */
+export function canonicalManifestJson(manifest: AppManifest): string {
+  const { signature: _ignored, ...rest } = manifest
+  void _ignored
+  return JSON.stringify(rest, Object.keys(rest).sort())
+}
 
 export class AppRegistry {
   private apps: Map<string, AppManifest> = new Map()
@@ -44,12 +70,40 @@ export class AppRegistry {
   }
 
   /**
-   * Register a new app manifest. Throws if the manifest fails the value
-   * engine's content check.
-   *
-   * NOTE: Cryptographic signature verification is still TODO — this
-   * method currently trusts the caller. The signature field is preserved
-   * on the manifest for the future verification step.
+   * Verify a third-party manifest's ECDSA signature against its
+   * declared author public key. Returns `true` for built-in manifests
+   * (empty `author.publicKey`) — the registry itself vouches for those.
+   */
+  async verifyManifestSignature(manifest: AppManifest): Promise<boolean> {
+    if (!manifest.author?.publicKey) {
+      // Built-in: trust the registry itself.
+      return true
+    }
+    if (!manifest.signature) {
+      return false
+    }
+    try {
+      const publicKey = await importEcdsaPublicKey(manifest.author.publicKey)
+      return await verifySignature(
+        canonicalManifestJson(manifest),
+        manifest.signature,
+        publicKey,
+      )
+    } catch (error) {
+      logger.log(
+        "WARN",
+        "AppRegistry",
+        "Signature verification threw — rejecting manifest",
+        { appId: manifest.id },
+        error,
+      )
+      return false
+    }
+  }
+
+  /**
+   * Register a new app manifest. Throws if either the SVP content
+   * check or the cryptographic signature check fails.
    */
   async registerApp(manifest: AppManifest): Promise<boolean> {
     const contentCheck = await valueEngine.analyzeContent(
@@ -57,6 +111,11 @@ export class AppRegistry {
     )
     if (!contentCheck.isValid) {
       throw new Error("التطبيق ينتهك بروتوكول القيم (SVP)")
+    }
+
+    const signatureValid = await this.verifyManifestSignature(manifest)
+    if (!signatureValid) {
+      throw new Error("توقيع المطور غير صالح — رفض التسجيل")
     }
 
     this.apps.set(manifest.id, manifest)

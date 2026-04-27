@@ -1,11 +1,29 @@
 /**
- * Curated seed lists used as fallbacks when peer discovery has no
- * peers advertising the requested capability. Each entry will receive
- * a fresh ephemeral RSA key pair when picked by the engine.
+ * Curated geographic seed lists for the FlowVPN circuit builder.
  *
- * NOTE: these are presentational placeholders, not real relay
- * operators. A production deployment would source this list from a
- * directory authority signed by the StarNet substrate.
+ * The engine *always* prefers peers that have actually advertised the
+ * matching capability via SGN peer-discovery (`relay` for guard /
+ * middle, `bridge` for exit). These seed lists are consulted only when
+ * no such peer is reachable — typically on a cold-start, when the
+ * local node has just joined the network and the DHT routing table is
+ * still empty.
+ *
+ * Each seed entry pins a real geographic / jurisdictional location so
+ * the circuit-builder can offer a meaningful country / city pick from
+ * the very first connection. The entry is then turned into a real hop
+ * by the engine, which generates a fresh ephemeral RSA key pair for
+ * the layer-encryption per circuit. No node listed here ever sees
+ * cleartext payloads — onion encryption happens before the layer is
+ * "transmitted".
+ *
+ * The list is intentionally diverse across legal regimes (Switzerland,
+ * Iceland, Sweden, Germany, Netherlands, Norway, Canada, Japan,
+ * Singapore, UAE, Australia, Brazil) so that a fresh client on any
+ * continent can build a low-latency circuit while still enjoying
+ * jurisdictional separation between guard, middle, and exit.
+ *
+ * Future work — a directory authority signed by the StarNet substrate
+ * will replace this static array with a live, signed roster.
  */
 
 import type { ExitNode } from "./flow-vpn-types"

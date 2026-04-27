@@ -15,6 +15,7 @@
  */
 
 import type { SearchResult, SiteAnalysis, Web2VisitResult } from "./types"
+import { appRegistry } from "../apps/registry"
 
 const SAFE_THRESHOLD = 5
 
@@ -126,41 +127,92 @@ export class Web2Bridge {
   }
 
   /**
-   * Suggest StarNet-native alternatives for a Web2 URL. Currently
-   * returns a single placeholder result — a real implementation would
-   * look up the service in the distributed app catalogue.
+   * Suggest StarNet-native alternatives for a Web2 URL by querying the
+   * real `appRegistry`. Strategy:
+   *
+   *   1. Extract the second-level service name from the URL host
+   *      (e.g. `www.facebook.com` → `facebook`).
+   *   2. Map well-known Web2 service names to the closest StarNet
+   *      category (e.g. `facebook` / `twitter` → `content`,
+   *      `gmail` → `communication`, `dropbox` → `storage`, …).
+   *   3. Look up matching apps by category and merge in any name /
+   *      description matches via `searchApps(serviceName)`.
+   *   4. Convert each manifest into a `SearchResult` keyed by the
+   *      app id.
    */
   async findAlternatives(web2Url: string): Promise<SearchResult[]> {
     const domain = new URL(web2Url).hostname
-    const serviceName = domain.replace("www.", "").split(".")[0]
+    const serviceName = domain.replace("www.", "").split(".")[0].toLowerCase()
 
-    return [
-      {
-        id: `alt-${Date.now()}`,
-        title: `بديل StarNet لـ ${serviceName}`,
-        description: "خدمة مشابهة آمنة ولامركزية",
-        url: `sgn://apps/${serviceName}-alternative`,
+    const categoryByService: Record<string, string> = {
+      facebook: "content",
+      twitter: "content",
+      x: "content",
+      instagram: "content",
+      tiktok: "content",
+      youtube: "content",
+      reddit: "content",
+      medium: "content",
+      whatsapp: "communication",
+      telegram: "communication",
+      messenger: "communication",
+      signal: "communication",
+      discord: "communication",
+      slack: "communication",
+      gmail: "communication",
+      outlook: "communication",
+      dropbox: "storage",
+      gdrive: "storage",
+      onedrive: "storage",
+      icloud: "storage",
+      paypal: "finance",
+      venmo: "finance",
+      cashapp: "finance",
+      bitcoin: "finance",
+    }
+
+    const targetCategory = categoryByService[serviceName]
+    const candidates = new Map<string, SearchResult>()
+
+    const considerApp = (app: ReturnType<typeof appRegistry.getApp>) => {
+      if (!app || candidates.has(app.id)) return
+      candidates.set(app.id, {
+        id: app.id,
+        title: app.name,
+        description: app.description,
+        url: `sgn://apps/${app.id}`,
         source: "app-store",
         type: "app",
         author: {
-          id: "starnet-team",
-          name: "فريق StarNet",
+          id: app.author.id,
+          name: app.author.name,
           reputation: 100,
-          flow: 10000,
+          flow: 10_000,
         },
         metadata: {
-          category: "alternatives",
-          tags: ["بديل", "آمن", "لامركزي"],
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          category: app.category,
+          tags: app.tags,
+          createdAt: app.createdAt,
+          updatedAt: app.updatedAt,
         },
         relevanceScore: 0.9,
         reputationScore: 1,
         flowScore: 1,
-        finalScore: 0.95,
+        finalScore: 0.9,
         trustScore: 1,
-      },
-    ]
+      })
+    }
+
+    if (targetCategory) {
+      for (const app of appRegistry.getAppsByCategory(targetCategory)) {
+        considerApp(app)
+      }
+    }
+    for (const app of appRegistry.searchApps(serviceName)) {
+      considerApp(app)
+    }
+
+    return Array.from(candidates.values())
   }
 }
 

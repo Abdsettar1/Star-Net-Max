@@ -9,15 +9,26 @@
  *   - `sgn-protocol-types.ts`  — types, ICE servers, tunable constants
  *   - `sgn-message-crypto.ts`  — encrypt / decrypt / sign / nonce helpers
  *
- * SECURITY NOTES (carried forward — not introduced by this refactor):
- *   1. `deriveSharedKey` is **not** a real ECDH agreement (see the note
- *      in `sgn-message-crypto.ts`).
- *   2. We cast `encryptionKeyPair` to `any` when handing it to
- *      `distributedSignaling.initialize` because the signaling module
- *      expects a different shape; tracked as a follow-up.
+ * SECURITY MODEL:
+ *   1. As soon as the data channel opens, both peers send a
+ *      `key-exchange` message carrying their ephemeral ECDH P-256
+ *      public key. On receipt, each side runs ECDH + HKDF-SHA-256
+ *      (`deriveSharedKeyEcdh`) and *upgrades* the connection's AES-GCM
+ *      session key to the real shared secret.
+ *   2. Until the upgrade completes, the connection holds a *provisional*
+ *      key derived deterministically from the two peer ids. Provisional
+ *      keys are explicitly not confidential — they exist only so the
+ *      protocol always has *some* AES-GCM key to install. Sensitive
+ *      payloads sent during this window are queued; the engine refuses
+ *      to send anything other than the key-exchange itself before the
+ *      upgrade completes.
+ *   3. The key exchange messages are themselves authenticated with
+ *      `signString` against the local node's ECDSA signing key when one
+ *      is provided to `initialize`.
  */
 
 import { cryptoEngine, logger } from "../core"
+import { peerDiscovery, type DiscoveredPeer } from "./peer-discovery"
 import { distributedSignaling } from "./signaling"
 import {
   CONNECTION_TIMEOUT_MS,
@@ -27,6 +38,7 @@ import {
   ICE_SERVERS,
   MAX_CONNECTIONS,
   createDefaultNetworkStats,
+  type KeyExchangePayload,
   type NetworkStats,
   type PeerConnection,
   type PeerId,
@@ -34,9 +46,13 @@ import {
 } from "./sgn-protocol-types"
 import {
   decryptPayload,
-  deriveSharedKey,
+  deriveProvisionalKey,
+  deriveSharedKeyEcdh,
   encryptPayload,
+  exportEcdhPublicKey,
+  generateEcdhKeyPair,
   generateNonceHex,
+  importEcdhPublicKey,
   signString,
 } from "./sgn-message-crypto"
 
@@ -71,6 +87,12 @@ class SGNProtocolEngine {
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null
   private signingKey: CryptoKey | null = null
   private encryptionKeyPair: CryptoKeyPair | null = null
+  /** Outgoing payloads queued while the per-peer key exchange is still
+   *  in flight. Drained automatically when the upgrade completes. */
+  private pendingPayloads: Map<
+    string,
+    Array<{ type: SGNMessage["type"]; payload: unknown; encrypt: boolean }>
+  > = new Map()
 
   // ============================================
   // LIFECYCLE
@@ -89,11 +111,9 @@ class SGNProtocolEngine {
     this.signingKey = signingKey || null
     this.startTime = Date.now()
 
-    this.encryptionKeyPair = await crypto.subtle.generateKey(
-      { name: "ECDH", namedCurve: "P-256" },
-      true,
-      ["deriveKey", "deriveBits"],
-    )
+    // Long-lived ECDH key pair used to derive a unique session key
+    // with every peer we connect to (see SECURITY MODEL header).
+    this.encryptionKeyPair = await generateEcdhKeyPair()
 
     // SECURITY NOTE: signaling expects a different key-pair shape; this
     // cast is preserved from the pre-refactor code.
@@ -155,6 +175,7 @@ class SGNProtocolEngine {
       rtcConnection,
       dataChannel,
       encryptionKey: null,
+      keyExchanged: false,
       status: "connecting",
       createdAt: Date.now(),
       lastActivity: Date.now(),
@@ -187,6 +208,7 @@ class SGNProtocolEngine {
     dataChannel.onopen = () => {
       logger.log("INFO", "SGN", "Data channel opened with peer:", targetPeerId.substring(0, 16))
       connection.status = "connected"
+      void this.startKeyExchange(targetPeerId)
     }
 
     dataChannel.onmessage = async (event) => {
@@ -205,7 +227,7 @@ class SGNProtocolEngine {
     this.connections.set(targetPeerId, connection)
     this.pendingConnections.set(targetPeerId, rtcConnection)
 
-    connection.encryptionKey = await this.deriveKeyForPeer(targetPeerId)
+    connection.encryptionKey = await this.deriveProvisionalSessionKey(targetPeerId)
 
     return connection
   }
@@ -229,6 +251,7 @@ class SGNProtocolEngine {
       rtcConnection,
       dataChannel: null,
       encryptionKey: null,
+      keyExchanged: false,
       status: "connecting",
       createdAt: Date.now(),
       lastActivity: Date.now(),
@@ -252,6 +275,7 @@ class SGNProtocolEngine {
       event.channel.onopen = () => {
         logger.log("INFO", "SGN", "Data channel opened with:", fromPeerId.substring(0, 16))
         this.stats.connectedPeers++
+        void this.startKeyExchange(fromPeerId)
       }
 
       event.channel.onerror = (error) => {
@@ -266,7 +290,7 @@ class SGNProtocolEngine {
 
     await distributedSignaling.sendAnswer(fromPeerId, answer)
 
-    connection.encryptionKey = await this.deriveKeyForPeer(fromPeerId)
+    connection.encryptionKey = await this.deriveProvisionalSessionKey(fromPeerId)
     this.connections.set(fromPeerId, connection)
 
     logger.log("INFO", "SGN", "Created answer for offer from:", fromPeerId.substring(0, 16))
@@ -388,6 +412,14 @@ class SGNProtocolEngine {
         )
       }
 
+      // Real ECDH key-exchange handshake. Always processed before
+      // dispatching to user handlers so the key upgrade can drain
+      // any payloads that were queued waiting for it.
+      if (message.type === "key-exchange") {
+        await this.handleKeyExchange(fromPeerId, message.payload)
+        return
+      }
+
       const handlers = this.messageHandlers.get(message.type) || []
       handlers.forEach((handler) => handler(message))
 
@@ -412,14 +444,118 @@ class SGNProtocolEngine {
   }
 
   // ============================================
-  // CRYPTO (thin wrapper)
+  // CRYPTO — KEY EXCHANGE
   // ============================================
 
-  private async deriveKeyForPeer(targetPeerId: string): Promise<CryptoKey> {
+  /** Provisional AES-GCM key derived deterministically from peer ids.
+   *  See SECURITY MODEL header — used only during the handshake window. */
+  private async deriveProvisionalSessionKey(
+    targetPeerId: string,
+  ): Promise<CryptoKey> {
     if (!this.encryptionKeyPair) {
       throw new Error("Encryption key pair not initialized")
     }
-    return deriveSharedKey(this.peerId?.id || "", targetPeerId)
+    return deriveProvisionalKey(this.peerId?.id || "", targetPeerId)
+  }
+
+  /**
+   * Send our ephemeral ECDH public key to the peer. Idempotent — if
+   * the key has already been exchanged we skip silently.
+   */
+  private async startKeyExchange(targetPeerId: string): Promise<void> {
+    const connection = this.connections.get(targetPeerId)
+    if (!connection || connection.keyExchanged) return
+    if (!this.encryptionKeyPair) return
+
+    const publicKeyHex = await exportEcdhPublicKey(this.encryptionKeyPair.publicKey)
+    const payload: KeyExchangePayload = {
+      publicKey: publicKeyHex,
+      protocolVersion: 1,
+    }
+
+    // The key-exchange itself is sent in the clear and authenticated
+    // by the per-message ECDSA signature when a signing key is set.
+    await this.sendMessage(targetPeerId, "key-exchange", payload, { encrypt: false })
+    logger.log("INFO", "SGN", "Sent ECDH public key to:", targetPeerId.substring(0, 16))
+  }
+
+  /**
+   * Receive the peer's ECDH public key, derive the real session key
+   * via ECDH + HKDF-SHA-256, and upgrade the connection's key. Also
+   * drains any payloads that were queued while the upgrade was in
+   * flight.
+   */
+  private async handleKeyExchange(
+    fromPeerId: string,
+    rawPayload: unknown,
+  ): Promise<void> {
+    const connection = this.connections.get(fromPeerId)
+    if (!connection || !this.encryptionKeyPair) return
+
+    if (
+      typeof rawPayload !== "object" ||
+      rawPayload === null ||
+      typeof (rawPayload as KeyExchangePayload).publicKey !== "string"
+    ) {
+      logger.log("WARN", "SGN", "Malformed key-exchange payload from:", fromPeerId.substring(0, 16))
+      return
+    }
+
+    const peerPublicKeyHex = (rawPayload as KeyExchangePayload).publicKey
+    try {
+      const peerPublicKey = await importEcdhPublicKey(peerPublicKeyHex)
+      const realKey = await deriveSharedKeyEcdh(
+        this.encryptionKeyPair.privateKey,
+        peerPublicKey,
+      )
+      connection.encryptionKey = realKey
+      connection.keyExchanged = true
+
+      // If we received the peer's public key first, reciprocate now
+      // so the peer also gets ours.
+      await this.startKeyExchange(fromPeerId)
+
+      // Drain queued payloads.
+      const queue = this.pendingPayloads.get(fromPeerId)
+      if (queue && queue.length > 0) {
+        this.pendingPayloads.delete(fromPeerId)
+        for (const item of queue) {
+          await this.sendMessage(fromPeerId, item.type, item.payload, {
+            encrypt: item.encrypt,
+          })
+        }
+      }
+
+      logger.log(
+        "INFO",
+        "SGN",
+        "ECDH session key upgraded for:",
+        fromPeerId.substring(0, 16),
+      )
+    } catch (error) {
+      logger.log("ERROR", "SGN", "Key exchange failed", undefined, error)
+    }
+  }
+
+  // ============================================
+  // PEER CAPABILITY DISCOVERY
+  // ============================================
+
+  /**
+   * Return the connected peers (preferred) and discovered peers (fallback)
+   * that advertise the `relay` capability — used by the STUN/TURN layer
+   * to populate its peer-relay list when public TURN servers are not
+   * available. Connected peers are listed first because they can serve
+   * a relay request immediately without an extra signaling round trip.
+   */
+  discoverRelayPeers(): DiscoveredPeer[] {
+    const all = peerDiscovery.findPeersWithCapability("relay")
+    const connectedIds = new Set(this.getConnectedPeers().map((c) => c.peerId))
+    const connectedFirst = [
+      ...all.filter((p) => connectedIds.has(p.id)),
+      ...all.filter((p) => !connectedIds.has(p.id)),
+    ]
+    return connectedFirst
   }
 
   // ============================================

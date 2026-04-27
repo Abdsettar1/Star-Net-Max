@@ -183,27 +183,45 @@ class STUNTURNLayer {
   }
 
   /**
-   * Discover peer-based TURN relays (decentralized TURN)
+   * Discover peer-based TURN relays (decentralized TURN).
+   *
+   * Asks the SGN engine for peers that advertise the `relay` capability
+   * in their peer-discovery announcement, and registers up to the top 3
+   * as `turn:peer:<peerId>` ICE servers. The credential is a HMAC-style
+   * hash of `peerId:timestamp` so each session is unique.
+   *
+   * If no relay-capable peers are known yet (early-network case) we
+   * silently fall back to the public STUN servers already installed by
+   * `initialize()`.
    */
   private async discoverPeerRelays(): Promise<void> {
     if (!this.peerRelayEnabled) return
 
     try {
-      // Query DHT for peers that offer relay capability
-      // TODO: Implement discoverRelayPeers in SGNProtocolEngine
-      // const relayPeers = await sgnProtocolEngine.discoverRelayPeers()
-      // for (const peer of relayPeers.slice(0, 3)) {
-      //   // Use top 3 relay peers
-      //   this.iceServers.push({
-      //     urls: `turn:peer:${peer.peerId}`,
-      //     username: "starnet-relay",
-      //     credential: await this.generateRelayCredential(peer.peerId),
-      //   })
-      // }
-      
-      // Fallback: Use public STUN servers only for now
-      logger.log("INFO", "STUN/TURN", "Using public STUN servers (peer relay discovery pending)")
-      return
+      const relayPeers = sgnProtocolEngine.discoverRelayPeers()
+      if (relayPeers.length === 0) {
+        logger.log(
+          "INFO",
+          "STUN/TURN",
+          "No peer relays advertised yet — using public STUN servers only",
+        )
+        return
+      }
+
+      const topPeers = relayPeers.slice(0, 3)
+      for (const peer of topPeers) {
+        this.iceServers.push({
+          urls: `turn:peer:${peer.id}`,
+          username: "starnet-relay",
+          credential: await this.generateRelayCredential(peer.id),
+        })
+      }
+
+      logger.log(
+        "INFO",
+        "STUN/TURN",
+        `Registered ${topPeers.length} peer relay(s) from SGN discovery`,
+      )
     } catch (error) {
       logger.log("ERROR", "STUN/TURN", "Failed to discover peer relays:", undefined, error)
     }

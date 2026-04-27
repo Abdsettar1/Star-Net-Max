@@ -18,7 +18,12 @@ export interface PeerConnection {
   peerId: string
   rtcConnection: RTCPeerConnection
   dataChannel: RTCDataChannel | null
+  /** AES-GCM session key. Starts as a provisional key derived from
+   *  the two peer ids and is upgraded to the real ECDH-derived key as
+   *  soon as both sides exchange ECDH public keys. */
   encryptionKey: CryptoKey | null
+  /** True once the real ECDH session key has been installed. */
+  keyExchanged: boolean
   status: "connecting" | "connected" | "disconnected" | "error"
   createdAt: number
   lastActivity: number
@@ -27,7 +32,15 @@ export interface PeerConnection {
 
 export interface SGNMessage {
   id: string
-  type: "handshake" | "data" | "search" | "broadcast" | "ack" | "ping" | "pong"
+  type:
+    | "handshake"
+    | "key-exchange"
+    | "data"
+    | "search"
+    | "broadcast"
+    | "ack"
+    | "ping"
+    | "pong"
   payload: unknown
   senderId: string
   recipientId?: string
@@ -35,6 +48,12 @@ export interface SGNMessage {
   nonce: string
   signature: string
   encrypted: boolean
+}
+
+/** Wire payload of a `key-exchange` message — raw ECDH P-256 public key, hex-encoded. */
+export interface KeyExchangePayload {
+  publicKey: string
+  protocolVersion: 1
 }
 
 export interface NetworkStats {
