@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "StarNet"
+version = "1.0.0"
+id = "artifacts/starnet"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 20870
+
+[services.development]
+run = "pnpm --filter @workspace/starnet run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/starnet", "run", "build" ]
+publicDir = "artifacts/starnet/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "20870"
+BASE_PATH = "/"
