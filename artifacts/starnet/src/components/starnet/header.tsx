@@ -56,7 +56,23 @@ export default function Header({ identity, balance }: HeaderProps) {
               <Shield className="relative w-6 h-6 text-violet-300" />
             </div>
             <div className="hidden sm:block">
-              <h1 className="font-bold text-white tracking-tight">StarNet</h1>
+              <h1 className="font-bold text-white tracking-tight flex items-baseline gap-1.5">
+                <span>StarNet</span>
+                {/*
+                  ∞ wordmark glyph — emerald → violet breathing. Sits on the
+                  baseline next to the brand, with a hairline of negative
+                  margin so the curves of the symbol visually align with the
+                  cap-height of the surrounding letters.
+                */}
+                <span
+                  aria-label="Infinite"
+                  title="∞"
+                  className="font-extrabold text-[18px] leading-none -mb-px select-none animate-[infinityBreathe_7s_ease-in-out_infinite]"
+                  style={{ fontFamily: "'Inter', system-ui, sans-serif" }}
+                >
+                  ∞
+                </span>
+              </h1>
               <div className="flex items-center gap-1.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                 <p className="text-[10px] text-[#7a7aa8] font-mono tracking-[0.2em]">SECURE · ∞</p>

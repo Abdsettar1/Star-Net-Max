@@ -76,7 +76,23 @@ export default function WelcomeScreen({ onCreateIdentity, isCreating }: WelcomeS
               <Shield className="w-12 h-12 text-violet-400" />
             </div>
           </div>
-          <h1 className="text-4xl font-bold text-white mb-2 tracking-tight">StarNet</h1>
+          <h1 className="text-4xl font-bold text-white mb-2 tracking-tight inline-flex items-baseline justify-center gap-2.5">
+            <span>StarNet</span>
+            {/*
+              ∞ wordmark glyph — emerald → violet breathing animation,
+              same as the in-app header. Sized relative to the brand
+              and offset by a hair for optical alignment with the
+              cap-height of the surrounding letters.
+            */}
+            <span
+              aria-label="Infinite"
+              title="∞"
+              className="font-extrabold leading-none text-[2rem] -mb-0.5 select-none animate-[infinityBreathe_7s_ease-in-out_infinite]"
+              style={{ fontFamily: "'Inter', system-ui, sans-serif" }}
+            >
+              ∞
+            </span>
+          </h1>
           <p className="text-[#8888aa]">البوابة إلى الإنترنت الآمن</p>
           <div className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#16162a] border border-[#2d2d5a]">
             <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />

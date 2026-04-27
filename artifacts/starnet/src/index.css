@@ -180,3 +180,33 @@
   0%   { background-position: 0% 50%; }
   100% { background-position: 200% 50%; }
 }
+
+/*
+ * ∞ Brand glyph (next to the "StarNet" wordmark) — calm, slow color
+ * breathing between emerald and violet. Uses both `color` and `text-shadow`
+ * so the glow keeps pace with the hue. Total cycle 7s, easing in-out for a
+ * professional, non-distracting feel.
+ */
+@keyframes infinityBreathe {
+  0%, 100% {
+    color: #34d399; /* emerald-400 */
+    text-shadow:
+      0 0 10px rgba(52, 211, 153, 0.65),
+      0 0 22px rgba(52, 211, 153, 0.35);
+  }
+  50% {
+    color: #a78bfa; /* violet-400 */
+    text-shadow:
+      0 0 10px rgba(167, 139, 250, 0.65),
+      0 0 22px rgba(167, 139, 250, 0.35);
+  }
+}
+
+/* Respect users who opted out of motion. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-\[infinityBreathe_7s_ease-in-out_infinite\] {
+    animation: none !important;
+    color: #34d399;
+    text-shadow: 0 0 10px rgba(52, 211, 153, 0.55);
+  }
+}
